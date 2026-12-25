@@ -1,0 +1,79 @@
+name: Gerar Dolphin
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # Versão do Dolphin em que a modificação foi feita.
+  DOLPHIN_COMMIT: a6519f734c3f31e2c32dbfb03c0bff912d1f7529
+
+jobs:
+  windows:
+    name: ${{ matrix.nome }}
+    runs-on: windows-2025
+    timeout-minutes: 350
+    strategy:
+      # Se uma versão falhar, a outra continua.
+      fail-fast: false
+      matrix:
+        include:
+          - nome: MeuDolphin
+            lto: "OFF"
+          - nome: MeuDolphin-LTO
+            lto: "ON"
+    steps:
+      - name: Baixar a modificação
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Baixar o Dolphin oficial
+        shell: cmd
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+          git init dolphin || exit /b 1
+          cd dolphin
+          git remote add origin https://github.com/dolphin-emu/dolphin.git
+          git fetch --depth 1 origin %DOLPHIN_COMMIT% || exit /b 1
+          git checkout FETCH_HEAD || exit /b 1
+          git submodule update --init --recursive --depth 1 --jobs 4 || exit /b 1
+
+      - name: Aplicar a modificação
+        shell: cmd
+        run: |
+          cd dolphin
+          git apply --ignore-whitespace --whitespace=nowarn ..\mod\meu-dolphin.patch || exit /b 1
+
+      - name: Compilar
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath`) do set "VSDIR=%%i"
+          call "%VSDIR%\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cd dolphin
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DUSE_SYSTEM_LIBS=OFF -DENABLE_AVX2=ON -DENABLE_LTO=${{ matrix.lto }} -DWARNINGS_AS_ERRORS=OFF -DENABLE_AUTOUPDATE=OFF -DENABLE_ANALYTICS=OFF || exit /b 1
+          cmake --build build --target dolphin-emu || exit /b 1
+
+      - name: Juntar os arquivos
+        shell: cmd
+        run: |
+          robocopy dolphin\build\Binaries pronto /E /XF *.pdb *.lib *.exp *.ilk /XD Sys Tests
+          if %ERRORLEVEL% GEQ 8 exit /b 1
+          robocopy dolphin\Data\Sys pronto\Sys /E
+          if %ERRORLEVEL% GEQ 8 exit /b 1
+          copy dolphin\COPYING pronto\ || exit /b 1
+          copy mod\LEIA-ME.md pronto\ || exit /b 1
+          type nul > pronto\portable.txt
+          if not exist pronto\Dolphin.exe exit /b 1
+          exit /b 0
+
+      - name: Entregar
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.nome }}
+          path: pronto
+          if-no-files-found: error
