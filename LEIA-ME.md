@@ -36,4 +36,13 @@ Mudar botões com o jogo aberto altera só o perfil daquele tipo de jogo.
 
 - **Configurar > Modo Fácil:** controle automático e Modo PC Fraco.
 - **Configurar > Personalização:** temas, cores, fonte, papel de parede, barra e estilo próprio.
-- **Botão direito no jogo:** controle e velocidade da CPU emulada.
+- **Botão direito no jogo:** controle, Dual Core, motor de vídeo e velocidade da CPU emulada.
+- **Diário de Desempenho:** um arquivo por partida em `User/Logs/Diario`.
+
+## As três versões
+
+São o mesmo programa, compilado de jeitos diferentes. Fique com a mais rápida no seu PC.
+
+- **MeuDolphin:** compilador da Microsoft, do jeito normal.
+- **MeuDolphin-LTO:** o mesmo, otimizando o programa inteiro de uma vez.
+- **MeuDolphin-Clang:** compilador LLVM/Clang, que é open source, também com LTO.

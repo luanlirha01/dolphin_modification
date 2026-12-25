@@ -391,8 +391,206 @@ index 0000000..366496a
 +Options/Sideways Wiimote = True
 +Extension = None
 +Rumble/Motor = `Motor L` | `Motor R`
+diff --git a/Source/Core/Common/BlockingLoop.h b/Source/Core/Common/BlockingLoop.h
+index 472a84b..d2dd3bf 100644
+--- a/Source/Core/Common/BlockingLoop.h
++++ b/Source/Core/Common/BlockingLoop.h
+@@ -4,11 +4,14 @@
+ #pragma once
+ 
+ #include <atomic>
++#include <chrono>
+ #include <mutex>
+ #include <thread>
+ 
++#include "Common/CommonTypes.h"
+ #include "Common/Event.h"
+ #include "Common/Flag.h"
++#include "Common/Thread.h"
+ 
+ namespace Common
+ {
+@@ -129,8 +132,20 @@ public:
+     // But a good implementation should call this before already.
+     Prepare();
+ 
++    using IdleClock = std::chrono::steady_clock;
++    bool is_idle = false;
++    IdleClock::time_point idle_since;
++
+     while (!m_shutdown.IsSet())
+     {
++      if (is_idle && m_running_state.load(std::memory_order_relaxed) != STATE_DONE)
++      {
++        is_idle = false;
++        const auto idle_time = std::chrono::nanoseconds(IdleClock::now() - idle_since).count();
++        m_idle_ns.store(m_idle_ns.load(std::memory_order_relaxed) + idle_time,
++                        std::memory_order_relaxed);
++      }
++
+       payload();
+ 
+       switch (m_running_state.load())
+@@ -171,6 +186,12 @@ public:
+         else
+         {
+           // Busy loop.
++          if (!is_idle)
++          {
++            is_idle = true;
++            idle_since = IdleClock::now();
++          }
++          PauseInBusyLoop();
+           break;
+         }
+         [[fallthrough]];
+@@ -232,6 +253,9 @@ public:
+   // that we will fall back from the busy loop to sleeping.
+   void AllowSleep() { m_may_sleep.Set(); }
+ 
++  // Time spent in the busy loop without any work, since the start.
++  s64 GetIdleNanoseconds() const { return m_idle_ns.load(std::memory_order_relaxed); }
++
+ private:
+   std::mutex m_wait_lock;
+   std::mutex m_prepare_lock;
+@@ -249,6 +273,7 @@ private:
+     STATE_LAST_EXECUTION = 2,
+     STATE_NEED_EXECUTION = 3
+   };
++  std::atomic<s64> m_idle_ns{0};
+   std::atomic<int> m_running_state;  // must be of type RUNNING_TYPE
+ 
+   Flag m_may_sleep;  // If this is set, we fall back from the busy loop to an event based
+diff --git a/Source/Core/Common/Thread.cpp b/Source/Core/Common/Thread.cpp
+index 8f8f691..f0aaa77 100644
+--- a/Source/Core/Common/Thread.cpp
++++ b/Source/Core/Common/Thread.cpp
+@@ -28,6 +28,10 @@
+ 
+ #include "Common/CommonTypes.h"
+ #ifdef _WIN32
++#include <algorithm>
++#include <map>
++#include <vector>
++
+ #include "Common/StringUtil.h"
+ #endif
+ 
+@@ -62,6 +66,56 @@ void SleepCurrentThread(int ms)
+   Sleep(ms);
+ }
+ 
++// Returns the logical processors of each physical core, as CPU Set IDs.
++static std::vector<std::vector<ULONG>> GetPhysicalCores()
++{
++  ULONG size = 0;
++  GetSystemCpuSetInformation(nullptr, 0, &size, GetCurrentProcess(), 0);
++  std::vector<u8> buffer(size);
++  if (size == 0 ||
++      !GetSystemCpuSetInformation(reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(buffer.data()),
++                                  size, &size, GetCurrentProcess(), 0))
++  {
++    return {};
++  }
++
++  std::map<std::pair<WORD, BYTE>, std::vector<ULONG>> cores;
++  for (ULONG offset = 0; offset < size;)
++  {
++    const auto* const info =
++        reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(buffer.data() + offset);
++    if (info->Size == 0)
++      break;
++    if (info->Type == CpuSetInformation)
++      cores[{info->CpuSet.Group, info->CpuSet.CoreIndex}].push_back(info->CpuSet.Id);
++    offset += info->Size;
++  }
++
++  std::vector<std::vector<ULONG>> result;
++  for (auto& [index, ids] : cores)
++    result.push_back(std::move(ids));
++  return result;
++}
++
++void OptimizeCurrentThread(ThreadRole role)
++{
++  const HANDLE thread = GetCurrentThread();
++  SetThreadPriority(thread, role == ThreadRole::Background ? THREAD_PRIORITY_BELOW_NORMAL :
++                                                             THREAD_PRIORITY_ABOVE_NORMAL);
++  if (role == ThreadRole::Background)
++    return;
++
++  static const std::vector<std::vector<ULONG>> cores = GetPhysicalCores();
++  if (cores.size() < 2)
++    return;
++
++  // Windows handles most device interrupts on the first core, so the emulated CPU, which is usually
++  // what limits the speed, gets the last one.
++  const std::vector<ULONG>& core =
++      role == ThreadRole::EmulatedCPU ? cores.back() : cores[cores.size() - 2];
++  SetThreadSelectedCpuSets(thread, core.data(), static_cast<ULONG>(core.size()));
++}
++
+ // Sets the debugger-visible name of the current thread.
+ // Uses trick documented in:
+ // https://docs.microsoft.com/en-us/visualstudio/debugger/how-to-set-a-thread-name-in-native-code
+@@ -114,6 +168,10 @@ void SetCurrentThreadName(const char* name)
+ 
+ #else  // !WIN32, so must be POSIX threads
+ 
++void OptimizeCurrentThread(ThreadRole)
++{
++}
++
+ void SetThreadAffinity(std::thread::native_handle_type thread, u32 mask)
+ {
+ #ifdef __APPLE__
+diff --git a/Source/Core/Common/Thread.h b/Source/Core/Common/Thread.h
+index 07f509e..a86db41 100644
+--- a/Source/Core/Common/Thread.h
++++ b/Source/Core/Common/Thread.h
+@@ -5,6 +5,10 @@
+ 
+ #include <thread>
+ 
++#ifdef _M_X86_64
++#include <emmintrin.h>
++#endif
++
+ #ifndef _WIN32
+ #include <tuple>
+ #endif
+@@ -21,6 +25,28 @@ void SetCurrentThreadAffinity(u32 mask);
+ 
+ void SleepCurrentThread(int ms);
+ 
++enum class ThreadRole
++{
++  EmulatedCPU,
++  Video,
++  // Work that may never slow down the other two.
++  Background,
++};
++
++// Gives the two threads that run the game a higher priority and prefers a physical core of its own
++// for each, so that they don't compete for the same one through Hyper-Threading.
++// Only a preference: Windows can still move them. Does nothing on other systems.
++void OptimizeCurrentThread(ThreadRole role);
++
++// Tells the CPU that this is a busy loop, which leaves more of the core to its other thread and
++// saves power that the integrated GPU can use.
++inline void PauseInBusyLoop()
++{
++#ifdef _M_X86_64
++  _mm_pause();
++#endif
++}
++
+ // Use this function during a spin-wait to make the current thread
+ // relax while another thread is working. This may be more efficient
+ // than using events because event functions use kernel calls.
 diff --git a/Source/Core/Core/CMakeLists.txt b/Source/Core/Core/CMakeLists.txt
-index 93102fa..59eee66 100644
+index 93102fa..996f2ce 100644
 --- a/Source/Core/Core/CMakeLists.txt
 +++ b/Source/Core/Core/CMakeLists.txt
 @@ -494,6 +494,8 @@ add_library(core
@@ -404,20 +602,39 @@ index 93102fa..59eee66 100644
    MemTools.cpp
    MemTools.h
    Movie.cpp
+@@ -506,6 +508,8 @@ add_library(core
+   NetPlayServer.h
+   NetworkCaptureLogger.cpp
+   NetworkCaptureLogger.h
++  PerformanceDiary.cpp
++  PerformanceDiary.h
+   PatchEngine.cpp
+   PatchEngine.h
+   PowerPC/BreakPoints.cpp
+@@ -773,6 +777,7 @@ if(WIN32)
+     videod3d
+     videod3d12
+     setupapi.lib
++    pdh.lib
+     iphlpapi.lib
+   )
+   target_compile_definitions(core PRIVATE "-D_WINSOCK_DEPRECATED_NO_WARNINGS")
 diff --git a/Source/Core/Core/Config/MainSettings.cpp b/Source/Core/Core/Config/MainSettings.cpp
-index b25f614..1a9e6a3 100644
+index b25f614..a40885e 100644
 --- a/Source/Core/Core/Config/MainSettings.cpp
 +++ b/Source/Core/Core/Config/MainSettings.cpp
-@@ -64,6 +64,8 @@ constexpr bool DEFAULT_CPU_THREAD = false;
+@@ -64,6 +64,10 @@ constexpr bool DEFAULT_CPU_THREAD = false;
  #endif
  const Info<bool> MAIN_CPU_THREAD{{System::Main, "Core", "CPUThread"}, DEFAULT_CPU_THREAD};
  const Info<bool> MAIN_LOAD_GAME_INTO_MEMORY{{System::Main, "Core", "LoadGameIntoMemory"}, false};
 +const Info<bool> MAIN_LOW_END_MODE{{System::Main, "Core", "LowEndMode"}, false};
++const Info<bool> MAIN_SEPARATE_CORES{{System::Main, "Core", "SeparateCores"}, true};
++const Info<bool> MAIN_PERFORMANCE_DIARY{{System::Main, "Core", "PerformanceDiary"}, true};
 +const Info<bool> MAIN_LOW_END_MODE_CHECKED{{System::Main, "Core", "LowEndModeChecked"}, false};
  const Info<bool> MAIN_SYNC_ON_SKIP_IDLE{{System::Main, "Core", "SyncOnSkipIdle"}, true};
  const Info<std::string> MAIN_DEFAULT_ISO{{System::Main, "Core", "DefaultISO"}, ""};
  const Info<bool> MAIN_ENABLE_CHEATS{{System::Main, "Core", "EnableCheats"}, false};
-@@ -538,6 +540,7 @@ const Info<bool> MAIN_MOVIE_SHOW_OSD{{System::Main, "Movie", "ShowMovieWindow"},
+@@ -538,6 +542,7 @@ const Info<bool> MAIN_MOVIE_SHOW_OSD{{System::Main, "Movie", "ShowMovieWindow"},
  
  // Main.Input
  
@@ -426,19 +643,22 @@ index b25f614..1a9e6a3 100644
  
  // Main.SDL_Hints
 diff --git a/Source/Core/Core/Config/MainSettings.h b/Source/Core/Core/Config/MainSettings.h
-index 6317a2a..3b978d0 100644
+index 6317a2a..394def1 100644
 --- a/Source/Core/Core/Config/MainSettings.h
 +++ b/Source/Core/Core/Config/MainSettings.h
-@@ -68,6 +68,8 @@ extern const Info<bool> MAIN_RUSH_FRAME_PRESENTATION;
+@@ -68,6 +68,11 @@ extern const Info<bool> MAIN_RUSH_FRAME_PRESENTATION;
  extern const Info<bool> MAIN_SMOOTH_EARLY_PRESENTATION;
  extern const Info<bool> MAIN_CPU_THREAD;
  extern const Info<bool> MAIN_LOAD_GAME_INTO_MEMORY;
 +extern const Info<bool> MAIN_LOW_END_MODE;
 +extern const Info<bool> MAIN_LOW_END_MODE_CHECKED;
++// Only used while the low end mode is on.
++extern const Info<bool> MAIN_SEPARATE_CORES;
++extern const Info<bool> MAIN_PERFORMANCE_DIARY;
  extern const Info<bool> MAIN_SYNC_ON_SKIP_IDLE;
  extern const Info<std::string> MAIN_DEFAULT_ISO;
  extern const Info<bool> MAIN_ENABLE_CHEATS;
-@@ -338,6 +340,8 @@ extern const Info<bool> MAIN_MOVIE_SHOW_OSD;
+@@ -338,6 +343,8 @@ extern const Info<bool> MAIN_MOVIE_SHOW_OSD;
  
  // Main.Input
  
@@ -447,12 +667,60 @@ index 6317a2a..3b978d0 100644
  extern const Info<bool> MAIN_INPUT_BACKGROUND_INPUT;
  
  extern const Config::Info<std::string> MAIN_SDL_HINT_JOYSTICK_ENHANCED_REPORTS;
+diff --git a/Source/Core/Core/Core.cpp b/Source/Core/Core/Core.cpp
+index fc614fd..305387b 100644
+--- a/Source/Core/Core/Core.cpp
++++ b/Source/Core/Core/Core.cpp
+@@ -61,11 +61,13 @@
+ #include "Core/HW/Wiimote.h"
+ #include "Core/Host.h"
+ #include "Core/IOS/IOS.h"
++#include "Core/LowEndMode.h"
+ #include "Core/MemTools.h"
+ #include "Core/Movie.h"
+ #include "Core/NetPlayClient.h"
+ #include "Core/NetPlayProto.h"
+ #include "Core/PatchEngine.h"
++#include "Core/PerformanceDiary.h"
+ #include "Core/PowerPC/GDBStub.h"
+ #include "Core/PowerPC/JitInterface.h"
+ #include "Core/PowerPC/PowerPC.h"
+@@ -322,7 +324,10 @@ static void CpuThread(Core::System& system, const std::optional<std::string>& sa
+                       bool delete_savestate)
+ {
+   if (system.IsDualCoreMode())
++  {
+     Common::SetCurrentThreadName("CPU thread");
++    LowEndMode::SetUpCurrentThread(Common::ThreadRole::EmulatedCPU);
++  }
+   else
+     Common::SetCurrentThreadName("CPU-GPU thread");
+ 
+@@ -468,6 +473,8 @@ static void FifoPlayerThread(Core::System& system, const std::optional<std::stri
+     // Spawn the GPU thread.
+     std::thread gpu_thread{[&] {
+       Common::SetCurrentThreadName("Video thread");
++      LowEndMode::SetUpCurrentThread(Common::ThreadRole::Video);
++      PerformanceDiary::RegisterCurrentThread(Common::ThreadRole::Video);
+ 
+       const bool is_init = init_video();
+       init_from_thread.set_value(is_init);
+@@ -670,6 +677,9 @@ static void EmuThread(Core::System& system, std::unique_ptr<BootParameters> boot
+ 
+   UpdateTitle(system);
+ 
++  PerformanceDiary::RegisterCurrentThread(Common::ThreadRole::EmulatedCPU);
++  const PerformanceDiary diary(system);
++
+   // Become the CPU thread.
+   cpu_thread_func(system, savestate_path, delete_savestate);
+ }
 diff --git a/Source/Core/Core/LowEndMode.cpp b/Source/Core/Core/LowEndMode.cpp
 new file mode 100644
-index 0000000..a108156
+index 0000000..1c742b1
 --- /dev/null
 +++ b/Source/Core/Core/LowEndMode.cpp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,113 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -519,6 +787,12 @@ index 0000000..a108156
 +  return Config::Get(Config::MAIN_LOW_END_MODE);
 +}
 +
++void SetUpCurrentThread(Common::ThreadRole role)
++{
++  if (IsEnabled() && Config::Get(Config::MAIN_SEPARATE_CORES))
++    Common::OptimizeCurrentThread(role);
++}
++
 +void SetEnabled(bool enabled)
 +{
 +  if (enabled == IsEnabled())
@@ -562,14 +836,16 @@ index 0000000..a108156
 +}  // namespace LowEndMode
 diff --git a/Source/Core/Core/LowEndMode.h b/Source/Core/Core/LowEndMode.h
 new file mode 100644
-index 0000000..b3bf1b4
+index 0000000..4ac40fd
 --- /dev/null
 +++ b/Source/Core/Core/LowEndMode.h
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,25 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
 +#pragma once
++
++#include "Common/Thread.h"
 +
 +// A single switch for the settings that matter most on slow PCs. It only changes the base
 +// configuration, so the settings Dolphin ships for each game still win where they are needed.
@@ -580,12 +856,470 @@ index 0000000..b3bf1b4
 +
 +bool IsEnabled();
 +
++// Call at the start of a thread, to share the few cores of a slow PC better.
++void SetUpCurrentThread(Common::ThreadRole role);
++
 +// Remembers the current value of every setting it changes, so that disabling restores them.
 +void SetEnabled(bool enabled);
 +
 +// Turns the mode on by itself the first time Dolphin runs on a slow PC. Never again after that.
 +void ApplyOnFirstRun();
 +}  // namespace LowEndMode
+diff --git a/Source/Core/Core/PerformanceDiary.cpp b/Source/Core/Core/PerformanceDiary.cpp
+new file mode 100644
+index 0000000..d198a63
+--- /dev/null
++++ b/Source/Core/Core/PerformanceDiary.cpp
+@@ -0,0 +1,387 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#include "Core/PerformanceDiary.h"
++
++#include <algorithm>
++#include <array>
++#include <ctime>
++#include <memory>
++#include <mutex>
++#include <vector>
++
++#include <fmt/chrono.h>
++#include <fmt/format.h>
++
++#ifdef _WIN32
++#include <windows.h>
++
++#include <pdh.h>
++#include <pdhmsg.h>
++#else
++#include <pthread.h>
++#include <time.h>
++#include <unistd.h>
++#endif
++
++#include "Common/CPUDetect.h"
++#include "Common/FileUtil.h"
++#include "Common/IOFile.h"
++#include "Common/TimeUtil.h"
++
++#include "Core/Config/GraphicsSettings.h"
++#include "Core/Config/MainSettings.h"
++#include "Core/ConfigManager.h"
++#include "Core/Core.h"
++#include "Core/LowEndMode.h"
++#include "Core/System.h"
++
++#include "VideoCommon/Fifo.h"
++#include "VideoCommon/PerformanceMetrics.h"
++#include "VideoCommon/Statistics.h"
++#include "VideoCommon/VideoEvents.h"
++
++namespace
++{
++constexpr auto SAMPLE_INTERVAL = std::chrono::seconds(1);
++constexpr int SAMPLES_PER_WRITE = 60;
++// Asking Windows about the GPU is the expensive part, so it's done less often.
++constexpr int SAMPLES_PER_GPU_QUERY = 3;
++
++std::mutex s_threads_mutex;
++
++#ifdef _WIN32
++s64 ToNanoseconds(const FILETIME& time)
++{
++  return ((static_cast<s64>(time.dwHighDateTime) << 32) | time.dwLowDateTime) * 100;
++}
++
++using ThreadHandle = HANDLE;
++
++s64 GetThreadCPUTime(ThreadHandle thread)
++{
++  FILETIME creation, exit, kernel, user;
++  if (!thread || !GetThreadTimes(thread, &creation, &exit, &kernel, &user))
++    return 0;
++  return ToNanoseconds(kernel) + ToNanoseconds(user);
++}
++
++s64 GetProcessCPUTime()
++{
++  FILETIME creation, exit, kernel, user;
++  if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user))
++    return 0;
++  return ToNanoseconds(kernel) + ToNanoseconds(user);
++}
++
++// Time that all logical processors together were busy.
++s64 GetSystemCPUTime()
++{
++  FILETIME idle, kernel, user;
++  if (!GetSystemTimes(&idle, &kernel, &user))
++    return 0;
++  // The kernel time includes the idle time.
++  return ToNanoseconds(kernel) + ToNanoseconds(user) - ToNanoseconds(idle);
++}
++
++// How busy the GPU is with this program and how fast the processor is running compared to its
++// nominal speed, which shows overheating and battery saving.
++class HardwareQuery
++{
++public:
++  HardwareQuery()
++  {
++    if (PdhOpenQueryW(nullptr, 0, &m_query) != ERROR_SUCCESS)
++    {
++      m_query = nullptr;
++      return;
++    }
++    const std::wstring gpu_path = L"\\GPU Engine(pid_" + std::to_wstring(GetCurrentProcessId()) +
++                                  L"_*)\\Utilization Percentage";
++    if (PdhAddEnglishCounterW(m_query, gpu_path.c_str(), 0, &m_gpu) != ERROR_SUCCESS)
++      m_gpu = nullptr;
++    if (PdhAddEnglishCounterW(m_query, L"\\Processor Information(_Total)\\% Processor Performance",
++                              0, &m_clock) != ERROR_SUCCESS)
++    {
++      m_clock = nullptr;
++    }
++    PdhCollectQueryData(m_query);
++  }
++  ~HardwareQuery()
++  {
++    if (m_query)
++      PdhCloseQuery(m_query);
++  }
++  HardwareQuery(const HardwareQuery&) = delete;
++  HardwareQuery& operator=(const HardwareQuery&) = delete;
++
++  void Update()
++  {
++    gpu_percent = -1;
++    clock_percent = -1;
++    if (!m_query || PdhCollectQueryData(m_query) != ERROR_SUCCESS)
++      return;
++
++    PDH_FMT_COUNTERVALUE value;
++    if (m_clock && PdhGetFormattedCounterValue(m_clock, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, nullptr,
++                                               &value) == ERROR_SUCCESS)
++    {
++      clock_percent = value.doubleValue;
++    }
++
++    DWORD size = 0;
++    DWORD count = 0;
++    if (!m_gpu || PdhGetFormattedCounterArrayW(m_gpu, PDH_FMT_DOUBLE, &size, &count, nullptr) !=
++                      static_cast<PDH_STATUS>(PDH_MORE_DATA))
++    {
++      return;
++    }
++    m_buffer.resize(size);
++    auto* const items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(m_buffer.data());
++    if (PdhGetFormattedCounterArrayW(m_gpu, PDH_FMT_DOUBLE, &size, &count, items) != ERROR_SUCCESS)
++      return;
++
++    // Each part of the GPU is listed on its own. The busiest one is what limits the speed.
++    gpu_percent = 0;
++    for (DWORD i = 0; i < count; ++i)
++      gpu_percent = std::max(gpu_percent, items[i].FmtValue.doubleValue);
++  }
++
++  // Negative if unknown.
++  double gpu_percent = -1;
++  double clock_percent = -1;
++
++private:
++  PDH_HQUERY m_query = nullptr;
++  PDH_HCOUNTER m_gpu = nullptr;
++  PDH_HCOUNTER m_clock = nullptr;
++  std::vector<u8> m_buffer;
++};
++
++int IsPluggedIn()
++{
++  SYSTEM_POWER_STATUS status;
++  if (!GetSystemPowerStatus(&status) || status.ACLineStatus > 1)
++    return -1;
++  return status.ACLineStatus;
++}
++#else
++using ThreadHandle = pthread_t;
++
++s64 GetClock(clockid_t clock)
++{
++  timespec time{};
++  if (clock_gettime(clock, &time) != 0)
++    return 0;
++  return s64{time.tv_sec} * 1'000'000'000 + time.tv_nsec;
++}
++
++s64 GetThreadCPUTime(ThreadHandle thread)
++{
++  clockid_t clock;
++  if (!thread || pthread_getcpuclockid(thread, &clock) != 0)
++    return 0;
++  return GetClock(clock);
++}
++
++s64 GetProcessCPUTime()
++{
++  return GetClock(CLOCK_PROCESS_CPUTIME_ID);
++}
++
++s64 GetSystemCPUTime()
++{
++  return 0;
++}
++
++class HardwareQuery
++{
++public:
++  void Update() {}
++  double gpu_percent = -1;
++  double clock_percent = -1;
++};
++
++int IsPluggedIn()
++{
++  return -1;
++}
++#endif
++
++ThreadHandle s_cpu_thread{};
++ThreadHandle s_video_thread{};
++
++// Turns a growing total of nanoseconds into the percentage of one core used since the last call.
++class Usage
++{
++public:
++  double Update(s64 total, s64 elapsed)
++  {
++    const s64 used = total - m_last_total;
++    m_last_total = total;
++    return elapsed > 0 ? std::max(0.0, 100.0 * static_cast<double>(used) / elapsed) : 0.0;
++  }
++
++private:
++  s64 m_last_total = 0;
++};
++}  // namespace
++
++void PerformanceDiary::RegisterCurrentThread(Common::ThreadRole role)
++{
++  std::lock_guard lk(s_threads_mutex);
++  ThreadHandle& handle = role == Common::ThreadRole::EmulatedCPU ? s_cpu_thread : s_video_thread;
++#ifdef _WIN32
++  if (handle)
++    CloseHandle(handle);
++  handle = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
++#else
++  handle = pthread_self();
++#endif
++}
++
++PerformanceDiary::PerformanceDiary(Core::System& system) : m_system(system)
++{
++  if (!Config::Get(Config::MAIN_PERFORMANCE_DIARY))
++    return;
++
++  const std::string directory = File::GetUserPath(D_LOGS_IDX) + "Diario/";
++  const auto now = Common::LocalTime(std::time(nullptr));
++  if (!now || !File::CreateFullPath(directory))
++    return;
++  m_path = fmt::format("{}{}_{:%Y-%m-%d_%H-%M-%S}.csv", directory,
++                       SConfig::GetInstance().GetGameID(), *now);
++
++  m_frame_hook =
++      GetVideoEvents().after_present_event.Register([this](const PresentInfo& present_info) {
++        if (present_info.reason == PresentInfo::PresentReason::VideoInterfaceDuplicate)
++          return;
++        const auto time = Clock::now();
++        if (m_last_frame != Clock::time_point{})
++        {
++          const s64 us =
++              std::chrono::duration_cast<std::chrono::microseconds>(time - m_last_frame).count();
++          if (us > m_worst_frame_us.load(std::memory_order_relaxed))
++            m_worst_frame_us.store(us, std::memory_order_relaxed);
++        }
++        m_last_frame = time;
++        m_frames.fetch_add(1, std::memory_order_relaxed);
++      });
++
++  m_thread = std::thread(&PerformanceDiary::Run, this);
++}
++
++PerformanceDiary::~PerformanceDiary()
++{
++  m_frame_hook.reset();
++  if (m_thread.joinable())
++  {
++    m_stop_event.Set();
++    m_thread.join();
++  }
++}
++
++std::string PerformanceDiary::MakeHeader() const
++{
++  std::string text = "# Diario de desempenho do Dolphin\n";
++  text += fmt::format("# jogo={} video={} dualcore={} syncgpu={}\n",
++                      SConfig::GetInstance().GetGameID(), Config::Get(Config::MAIN_GFX_BACKEND),
++                      m_system.IsDualCoreMode(), Config::Get(Config::MAIN_SYNC_GPU));
++  text += fmt::format("# resolucao={}x msaa={} shaders={} vbiskip={} clock_emulado={}\n",
++                      Config::Get(Config::GFX_EFB_SCALE), Config::Get(Config::GFX_MSAA),
++                      static_cast<int>(Config::Get(Config::GFX_SHADER_COMPILATION_MODE)),
++                      Config::Get(Config::GFX_HACK_VI_SKIP),
++                      Config::Get(Config::MAIN_OVERCLOCK_ENABLE) ?
++                          Config::Get(Config::MAIN_OVERCLOCK) :
++                          1.0f);
++  text += fmt::format("# pc_fraco={} nucleos_separados={} nucleos_logicos={}\n",
++                      LowEndMode::IsEnabled(), Config::Get(Config::MAIN_SEPARATE_CORES),
++                      cpu_info.num_cores);
++  // Percentages of cpu_emulada, video and video_esperando are of one core. -1 means unknown.
++  text += "segundo,fps,velocidade,velocidade_maxima,pior_quadro_ms,cpu_emulada,video,"
++          "video_esperando,programa,pc,placa_de_video,clock_do_processador,na_tomada,"
++          "texturas_novas,shaders_novos\n";
++  return text;
++}
++
++void PerformanceDiary::WriteToFile(std::string* text)
++{
++  File::IOFile file(m_path, "ab");
++  file.WriteString(*text);
++  text->clear();
++}
++
++void PerformanceDiary::Run()
++{
++  Common::SetCurrentThreadName("Performance Diary");
++  Common::OptimizeCurrentThread(Common::ThreadRole::Background);
++
++  std::string text = MakeHeader();
++  HardwareQuery hardware;
++  Usage cpu_usage, video_usage, video_idle_usage, process_usage, system_usage;
++  u32 last_textures = 0;
++  u32 last_shaders = 0;
++
++  const auto start = Clock::now();
++  auto last_sample = start;
++  bool is_first = true;
++
++  for (int sample = 0; !m_stop_event.WaitFor(SAMPLE_INTERVAL); ++sample)
++  {
++    const auto now = Clock::now();
++    const s64 elapsed = std::chrono::nanoseconds(now - last_sample).count();
++    last_sample = now;
++
++    s64 cpu_time;
++    s64 video_time = 0;
++    {
++      std::lock_guard lk(s_threads_mutex);
++      cpu_time = GetThreadCPUTime(s_cpu_thread);
++      if (m_system.IsDualCoreMode())
++        video_time = GetThreadCPUTime(s_video_thread);
++    }
++    const double cpu = cpu_usage.Update(cpu_time, elapsed);
++    const double video = video_usage.Update(video_time, elapsed);
++    const double video_idle =
++        video_idle_usage.Update(m_system.GetFifo().GetGpuIdleNanoseconds(), elapsed);
++    const double process =
++        process_usage.Update(GetProcessCPUTime(), elapsed) / std::max(cpu_info.num_cores, 1);
++    const double system =
++        system_usage.Update(GetSystemCPUTime(), elapsed) / std::max(cpu_info.num_cores, 1);
++
++    const double frames =
++        m_frames.exchange(0, std::memory_order_relaxed) * 1e9 / static_cast<double>(elapsed);
++    const double worst_frame = m_worst_frame_us.exchange(0, std::memory_order_relaxed) / 1000.0;
++
++    if (sample % SAMPLES_PER_GPU_QUERY == 0)
++      hardware.Update();
++
++    // These counters restart when a game starts, and reading them while the video thread counts is
++    // harmless: at worst one more or one less.
++    const u32 textures = g_stats.num_textures_created;
++    const u32 shaders = g_stats.num_pixel_shaders_created + g_stats.num_vertex_shaders_created;
++    const u32 new_textures = textures >= last_textures ? textures - last_textures : 0;
++    const u32 new_shaders = shaders >= last_shaders ? shaders - last_shaders : 0;
++    last_textures = textures;
++    last_shaders = shaders;
++
++    if (sample % SAMPLES_PER_WRITE == SAMPLES_PER_WRITE - 1)
++      WriteToFile(&text);
++
++    // The first sample only sets the starting points. While paused there is nothing to measure.
++    if (is_first || Core::GetState(m_system) != Core::State::Running)
++    {
++      is_first = false;
++      continue;
++    }
++
++    const auto& metrics = m_system.GetPerfMetrics();
++    text += fmt::format(
++        "{},{:.1f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{:.0f},{},{},{}\n",
++        std::chrono::duration_cast<std::chrono::seconds>(now - start).count(), frames,
++        metrics.GetSpeed() * 100, metrics.GetMaxSpeed() * 100, worst_frame, cpu, video, video_idle,
++        process, system, hardware.gpu_percent, hardware.clock_percent, IsPluggedIn(), new_textures,
++        new_shaders);
++  }
++  WriteToFile(&text);
++}
+diff --git a/Source/Core/Core/PerformanceDiary.h b/Source/Core/Core/PerformanceDiary.h
+new file mode 100644
+index 0000000..7eadcad
+--- /dev/null
++++ b/Source/Core/Core/PerformanceDiary.h
+@@ -0,0 +1,56 @@
++// Copyright 2026 Dolphin Emulator Project
++// SPDX-License-Identifier: GPL-2.0-or-later
++
++#pragma once
++
++#include <atomic>
++#include <chrono>
++#include <string>
++#include <thread>
++
++#include "Common/CommonTypes.h"
++#include "Common/Event.h"
++#include "Common/HookableEvent.h"
++#include "Common/Thread.h"
++
++namespace Core
++{
++class System;
++}
++
++// Writes down once per second how fast the running game is and what is keeping it from being
++// faster. Every game session gets its own file in Logs/Diario.
++//
++// Everything is measured by a low priority thread and kept in memory. The file is only touched
++// once per minute and when the game ends, so that a crash doesn't lose the whole session.
++class PerformanceDiary
++{
++public:
++  explicit PerformanceDiary(Core::System& system);
++  ~PerformanceDiary();
++
++  PerformanceDiary(const PerformanceDiary&) = delete;
++  PerformanceDiary& operator=(const PerformanceDiary&) = delete;
++
++  // Call from the thread itself.
++  static void RegisterCurrentThread(Common::ThreadRole role);
++
++private:
++  using Clock = std::chrono::steady_clock;
++
++  void Run();
++  std::string MakeHeader() const;
++  void WriteToFile(std::string* text);
++
++  Core::System& m_system;
++  std::string m_path;
++
++  std::atomic<u32> m_frames{0};
++  std::atomic<s64> m_worst_frame_us{0};
++  // Only used by the thread that presents frames.
++  Clock::time_point m_last_frame{};
++  Common::EventHook m_frame_hook;
++
++  Common::Event m_stop_event;
++  std::thread m_thread;
++};
 diff --git a/Source/Core/DolphinQt/CMakeLists.txt b/Source/Core/DolphinQt/CMakeLists.txt
 index ad8298e..046f2fb 100644
 --- a/Source/Core/DolphinQt/CMakeLists.txt
@@ -664,7 +1398,7 @@ index c27d6e9..678ab16 100644
    Audio,
    Paths,
 diff --git a/Source/Core/DolphinQt/GameList/GameList.cpp b/Source/Core/DolphinQt/GameList/GameList.cpp
-index 483a35b..22ef32b 100644
+index 483a35b..3422e11 100644
 --- a/Source/Core/DolphinQt/GameList/GameList.cpp
 +++ b/Source/Core/DolphinQt/GameList/GameList.cpp
 @@ -19,9 +19,12 @@
@@ -717,7 +1451,7 @@ index 483a35b..22ef32b 100644
  #include "DolphinQt/QtUtils/DolphinFileDialog.h"
  #include "DolphinQt/QtUtils/DoubleClickEventFilter.h"
  #include "DolphinQt/QtUtils/ModalMessageBox.h"
-@@ -70,6 +81,9 @@
+@@ -70,8 +81,13 @@
  #include "DolphinQt/Settings.h"
  #include "DolphinQt/WiiUpdate.h"
  
@@ -726,8 +1460,12 @@ index 483a35b..22ef32b 100644
 +
  #include "UICommon/GameFile.h"
  
++#include "VideoCommon/VideoBackendBase.h"
++
  namespace
-@@ -174,6 +188,21 @@ GameList::GameList(QWidget* parent) : QStackedWidget(parent), m_model(this)
+ {
+ class GameListTableView : public QTableView
+@@ -174,6 +190,21 @@ GameList::GameList(QWidget* parent) : QStackedWidget(parent), m_model(this)
  
    connect(&Settings::Instance(), &Settings::MetadataRefreshCompleted, this,
            [this] { m_grid_proxy->invalidate(); });
@@ -749,7 +1487,7 @@ index 483a35b..22ef32b 100644
  }
  
  void GameList::PurgeCache()
-@@ -432,6 +461,8 @@ void GameList::ShowContextMenu(const QPoint&)
+@@ -432,6 +463,8 @@ void GameList::ShowContextMenu(const QPoint&)
        menu->addAction(tr("&Wiki"), this, &GameList::OpenWiki);
      }
  
@@ -758,7 +1496,7 @@ index 483a35b..22ef32b 100644
      menu->addSeparator();
  
      if (!is_mod_descriptor && DiscIO::IsDisc(platform))
-@@ -568,6 +599,107 @@ void GameList::ShowContextMenu(const QPoint&)
+@@ -568,6 +601,157 @@ void GameList::ShowContextMenu(const QPoint&)
    menu->exec(QCursor::pos());
  }
  
@@ -835,6 +1573,56 @@ index 483a35b..22ef32b 100644
 +  for (const std::string& profile : profiles)
 +  {
 +    add_profile(QString::fromStdString(profile), profile, true, profile == current_profile);
++  }
++
++  // Dual Core
++  bool dual_core = false;
++  bool sync_gpu = false;
++  const bool has_dual_core = core->Get("CPUThread", &dual_core, false);
++  core->Get("SyncGPU", &sync_gpu, false);
++
++  auto* const dual_core_menu = menu->addMenu(QStringLiteral("Dual Core deste jogo"));
++  auto* const dual_core_group = new QActionGroup(dual_core_menu);
++  const auto add_dual_core = [&](const QString& text, const std::string& cpu_thread,
++                                 const std::string& sync, bool checked) {
++    auto* const action = dual_core_menu->addAction(text);
++    action->setCheckable(true);
++    action->setChecked(checked);
++    dual_core_group->addAction(action);
++    connect(action, &QAction::triggered, this, [game_id, cpu_thread, sync] {
++      SetGameOptions(game_id, {{"Core", "CPUThread", cpu_thread}, {"Core", "SyncGPU", sync}});
++    });
++  };
++  add_dual_core(QStringLiteral("Automático"), "", "", !has_dual_core);
++  add_dual_core(QStringLiteral("Rápido"), "True", "False",
++                has_dual_core && dual_core && !sync_gpu);
++  add_dual_core(QStringLiteral("Sincronizado (se o jogo der erro)"), "True", "True",
++                has_dual_core && dual_core && sync_gpu);
++  add_dual_core(QStringLiteral("Desligado (mais lento e mais seguro)"), "False", "",
++                has_dual_core && !dual_core);
++
++  // Video backend
++  std::string current_backend;
++  core->Get("GFXBackend", &current_backend);
++  auto* const backend_menu = menu->addMenu(QStringLiteral("Motor de vídeo deste jogo"));
++  auto* const backend_group = new QActionGroup(backend_menu);
++  const auto add_backend = [&](const QString& text, const std::string& backend) {
++    auto* const action = backend_menu->addAction(text);
++    action->setCheckable(true);
++    action->setChecked(backend == current_backend);
++    backend_group->addAction(action);
++    connect(action, &QAction::triggered, this,
++            [game_id, backend] { SetGameOptions(game_id, {{"Core", "GFXBackend", backend}}); });
++  };
++  add_backend(QStringLiteral("Automático"), "");
++  for (const auto& backend : VideoBackendBase::GetAvailableBackends())
++  {
++    // The Vulkan driver for Windows doesn't exist for the Intel HD 5500.
++    static constexpr std::array HIDDEN{"Software Renderer", "Null", "Vulkan"};
++    if (std::ranges::find(HIDDEN, backend->GetConfigName()) == HIDDEN.end())
++    {
++      add_backend(QString::fromStdString(backend->GetDisplayName()), backend->GetConfigName());
++    }
 +  }
 +
 +  // Emulated CPU clock
@@ -1715,10 +2503,10 @@ index 501cb73..f7b4f06 100644
    void SetStyleType(StyleType type);
 diff --git a/Source/Core/DolphinQt/Settings/EasyPane.cpp b/Source/Core/DolphinQt/Settings/EasyPane.cpp
 new file mode 100644
-index 0000000..90946fc
+index 0000000..50fdd96
 --- /dev/null
 +++ b/Source/Core/DolphinQt/Settings/EasyPane.cpp
-@@ -0,0 +1,104 @@
+@@ -0,0 +1,116 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -1793,9 +2581,21 @@ index 0000000..90946fc
 +      "primeira vez. Ao desligar, suas opções antigas voltam.")));
 +  pc_layout->addWidget(MakeText(
 +      QStringLiteral("Se um jogo ainda ficar lento, clique nele com o botão direito e teste "
-+                     "\"CPU emulada deste jogo\" em 80%. Se ele travar ou fechar, desligue o "
-+                     "Dual Core na aba Geral.")));
++                     "\"CPU emulada deste jogo\" em 80%. Se ele travar ou der erro, escolha "
++                     "\"Sincronizado\" em \"Dual Core deste jogo\".")));
++  pc_layout->addWidget(
++      new ConfigBool(QStringLiteral("Separar o jogo e o vídeo em núcleos diferentes"),
++                     Config::MAIN_SEPARATE_CORES));
 +  main_layout->addWidget(pc_group);
++
++  auto* const diary_group = new QGroupBox(QStringLiteral("Diário de Desempenho"));
++  auto* const diary_layout = new QVBoxLayout{diary_group};
++  diary_layout->addWidget(new ConfigBool(QStringLiteral("Anotar o desempenho enquanto eu jogo"),
++                                         Config::MAIN_PERFORMANCE_DIARY));
++  diary_layout->addWidget(MakeText(
++      QStringLiteral("Cria um arquivo por partida em User/Logs/Diario, com o FPS e o que está "
++                     "segurando o jogo. Quase não pesa.")));
++  main_layout->addWidget(diary_group);
 +  main_layout->addStretch(1);
 +}
 +
@@ -1879,7 +2679,7 @@ index 350a6e3..5365cd8 100644
  void InterfacePane::OnLanguageChanged()
 diff --git a/Source/Core/DolphinQt/Settings/PersonalizationPane.cpp b/Source/Core/DolphinQt/Settings/PersonalizationPane.cpp
 new file mode 100644
-index 0000000..7e90cff
+index 0000000..7609227
 --- /dev/null
 +++ b/Source/Core/DolphinQt/Settings/PersonalizationPane.cpp
 @@ -0,0 +1,443 @@
@@ -2065,8 +2865,8 @@ index 0000000..7e90cff
 +                                    const std::vector<std::pair<QString, int>>& choices)
 +{
 +  auto* const combo = new NoWheel<QComboBox>;
-+  for (const auto& [text, data] : choices)
-+    combo->addItem(text, data);
++  for (const auto& [text, choice] : choices)
++    combo->addItem(text, choice);
 +  layout->addRow(label, combo);
 +
 +  connect(combo, &QComboBox::activated, this, [this, combo, value] {
@@ -2865,12 +3665,45 @@ index 33e98b7..d7fb241 100644
    Common::EventHook m_hotplug_event_hook;
    std::vector<std::unique_ptr<ControllerEmu::EmulatedController>> m_controllers;
    const std::string m_ini_name;
+diff --git a/Source/Core/VideoCommon/AsyncShaderCompiler.cpp b/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
+index 83eaa2e..70ecbfa 100644
+--- a/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
++++ b/Source/Core/VideoCommon/AsyncShaderCompiler.cpp
+@@ -10,6 +10,7 @@
+ #include "Common/Thread.h"
+ 
+ #include "Core/Core.h"
++#include "Core/LowEndMode.h"
+ #include "Core/System.h"
+ 
+ namespace VideoCommon
+@@ -206,6 +207,7 @@ void AsyncShaderCompiler::WorkerThreadExit(void* param)
+ void AsyncShaderCompiler::WorkerThreadEntryPoint(void* param)
+ {
+   Common::SetCurrentThreadName("AsyncShaderCompiler Worker");
++  LowEndMode::SetUpCurrentThread(Common::ThreadRole::Background);
+ 
+   // Initialize worker thread with backend-specific method.
+   if (!WorkerThreadInitWorkerThread(param))
+diff --git a/Source/Core/VideoCommon/Fifo.h b/Source/Core/VideoCommon/Fifo.h
+index 2afa110..4a5e5fe 100644
+--- a/Source/Core/VideoCommon/Fifo.h
++++ b/Source/Core/VideoCommon/Fifo.h
+@@ -71,6 +71,8 @@ public:
+   void FlushGpu();
+   void RunGpu();
+   void GpuMaySleep();
++  // Time the GPU thread spent waiting for the CPU in a busy loop.
++  s64 GetGpuIdleNanoseconds() const { return m_gpu_mainloop.GetIdleNanoseconds(); }
+   void RunGpuLoop();
+   void ExitGpuLoop();
+   void EmulatorState(bool running);
 diff --git a/Source/UnitTests/Core/AutoProfileTest.cpp b/Source/UnitTests/Core/AutoProfileTest.cpp
 new file mode 100644
-index 0000000..49f176b
+index 0000000..5bccf74
 --- /dev/null
 +++ b/Source/UnitTests/Core/AutoProfileTest.cpp
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,355 @@
 +// Copyright 2026 Dolphin Emulator Project
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +
@@ -3059,7 +3892,9 @@ index 0000000..49f176b
 +        std::string saved_value;
 +        EXPECT_TRUE(result->Get(key, &saved_value)) << path << ": " << key;
 +        if (value.starts_with('`'))
++        {
 +          EXPECT_EQ(saved_value, value) << path << ": " << key;
++        }
 +
 +        for (const std::string& part : SplitString(value, '|'))
 +        {
