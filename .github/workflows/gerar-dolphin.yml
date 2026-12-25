@@ -21,10 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - nome: MeuDolphin
-            lto: "OFF"
-          - nome: MeuDolphin-LTO
-            lto: "ON"
           # Compilado com o LLVM/Clang, que é open source, em vez do compilador da Microsoft.
           - nome: MeuDolphin-Clang
             lto: "ON"
@@ -53,6 +49,13 @@ jobs:
           cd dolphin
           git apply --ignore-whitespace --whitespace=nowarn ..\mod\meu-dolphin.patch || exit /b 1
 
+      - name: Instalar o Clang mais novo
+        if: matrix.clang == '1'
+        shell: cmd
+        run: |
+          choco upgrade llvm -y --no-progress || exit /b 1
+          "C:\Program Files\LLVM\bin\clang-cl.exe" --version
+
       - name: Compilar
         shell: cmd
         run: |
@@ -62,12 +65,12 @@ jobs:
           set "COMPILADOR=-DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl"
           if "${{ matrix.clang }}"=="1" (
             set "PATH=C:\Program Files\LLVM\bin;%PATH%"
-            set "CFLAGS=/clang:-ffp-contract=off"
-            set "CXXFLAGS=/clang:-ffp-contract=off"
-            set "COMPILADOR=-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link"
+            set "CFLAGS=/clang:-ffp-contract=off -Wno-incompatible-pointer-types -Wno-implicit-function-declaration -Wno-int-conversion"
+            set "CXXFLAGS=/clang:-ffp-contract=off -Wno-c++11-narrowing"
+            set "COMPILADOR=-DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_LINKER=lld-link -DCMAKE_MT=mt"
           )
           cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release %COMPILADOR% -DUSE_SYSTEM_LIBS=OFF -DENABLE_AVX2=ON -DENABLE_LTO=${{ matrix.lto }} -DWARNINGS_AS_ERRORS=OFF -DENABLE_AUTOUPDATE=OFF -DENABLE_ANALYTICS=OFF || exit /b 1
-          cmake --build build --target dolphin-emu || exit /b 1
+          cmake --build build --target dolphin-emu -- -k 0 || exit /b 1
 
       - name: Juntar os arquivos
         shell: cmd
