@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index f07f697..7736914 100644
+index f07f697..2ca098f 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -106,6 +106,8 @@ option(USE_UPNP "Enables UPnP port mapping support" ON)
@@ -23,7 +23,18 @@ index f07f697..7736914 100644
  
    # Disable some warnings
    add_compile_options(
-@@ -385,6 +388,15 @@ if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+@@ -293,7 +296,9 @@ if(MSVC)
+ 
+   # Request deterministic builds
+   add_compile_options(/experimental:deterministic)
+-  add_link_options(/experimental:deterministic)
++  if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
++    add_link_options(/experimental:deterministic)
++  endif()
+ 
+   # Enable function-level linking
+   add_compile_options(/Gy)
+@@ -385,6 +390,15 @@ if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
    find_library(OPENGL_LIBRARY OpenGL)
  endif()
  
@@ -391,6 +402,32 @@ index 0000000..366496a
 +Options/Sideways Wiimote = True
 +Extension = None
 +Rumble/Motor = `Motor L` | `Motor R`
+diff --git a/Externals/implot/CMakeLists.txt b/Externals/implot/CMakeLists.txt
+index 6bd593f..2a2e994 100644
+--- a/Externals/implot/CMakeLists.txt
++++ b/Externals/implot/CMakeLists.txt
+@@ -22,6 +22,6 @@ target_link_libraries(implot
+ 
+ # https://github.com/epezent/implot/pull/565
+ target_compile_options(implot PRIVATE
+-  $<$<CXX_COMPILER_ID:MSVC>:/FI${CMAKE_CURRENT_SOURCE_DIR}/implot_isnan_fix.h>
+-  $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-include ${CMAKE_CURRENT_SOURCE_DIR}/implot_isnan_fix.h>
++  $<$<BOOL:${MSVC}>:/FI${CMAKE_CURRENT_SOURCE_DIR}/implot_isnan_fix.h>
++  $<$<NOT:$<BOOL:${MSVC}>>:-include ${CMAKE_CURRENT_SOURCE_DIR}/implot_isnan_fix.h>
+ )
+diff --git a/Source/Core/Common/Assert.h b/Source/Core/Common/Assert.h
+index ab31424..66a009d 100644
+--- a/Source/Core/Common/Assert.h
++++ b/Source/Core/Common/Assert.h
+@@ -17,7 +17,7 @@
+                                "An error occurred.\n\n" _fmt_ "\n\n"                               \
+                                "  Condition: {}\n  File: {}\n  Line: {}\n  Function: {}\n\n"       \
+                                "Ignore and continue?",                                             \
+-                               __VA_ARGS__ __VA_OPT__(, ) #_a_, __FILE__, __LINE__, __func__))     \
++                               __VA_OPT__(__VA_ARGS__, ) #_a_, __FILE__, __LINE__, __func__))      \
+         Crash();                                                                                   \
+     }                                                                                              \
+   } while (0)
 diff --git a/Source/Core/Common/BlockingLoop.h b/Source/Core/Common/BlockingLoop.h
 index 472a84b..d2dd3bf 100644
 --- a/Source/Core/Common/BlockingLoop.h
@@ -462,6 +499,32 @@ index 472a84b..d2dd3bf 100644
    std::atomic<int> m_running_state;  // must be of type RUNNING_TYPE
  
    Flag m_may_sleep;  // If this is set, we fall back from the busy loop to an event based
+diff --git a/Source/Core/Common/Crypto/AES.cpp b/Source/Core/Common/Crypto/AES.cpp
+index 7d6ddb6..6fc08ae 100644
+--- a/Source/Core/Common/Crypto/AES.cpp
++++ b/Source/Core/Common/Crypto/AES.cpp
+@@ -23,7 +23,7 @@
+ #endif
+ #endif
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) && !defined(__clang__)
+ #define ATTRIBUTE_TARGET(x)
+ #else
+ #define ATTRIBUTE_TARGET(x) [[gnu::target(x)]]
+diff --git a/Source/Core/Common/Crypto/SHA1.cpp b/Source/Core/Common/Crypto/SHA1.cpp
+index bca90ec..4198354 100644
+--- a/Source/Core/Common/Crypto/SHA1.cpp
++++ b/Source/Core/Common/Crypto/SHA1.cpp
+@@ -26,7 +26,7 @@
+ #endif
+ #endif
+ 
+-#ifdef _MSC_VER
++#if defined(_MSC_VER) && !defined(__clang__)
+ #define ATTRIBUTE_TARGET(x)
+ #else
+ #define ATTRIBUTE_TARGET(x) [[gnu::target(x)]]
 diff --git a/Source/Core/Common/Thread.cpp b/Source/Core/Common/Thread.cpp
 index 8f8f691..f0aaa77 100644
 --- a/Source/Core/Common/Thread.cpp
@@ -715,6 +778,19 @@ index fc614fd..305387b 100644
    // Become the CPU thread.
    cpu_thread_func(system, savestate_path, delete_savestate);
  }
+diff --git a/Source/Core/Core/IOS/Network/Socket.cpp b/Source/Core/Core/IOS/Network/Socket.cpp
+index 9e5ce3e..9e5b84c 100644
+--- a/Source/Core/Core/IOS/Network/Socket.cpp
++++ b/Source/Core/Core/IOS/Network/Socket.cpp
+@@ -754,7 +754,7 @@ WiiSocket::ConnectingState WiiSocket::GetConnectingState() const
+   Common::ScopeGuard guard([&state] { Common::RestoreNetworkErrorState(state); });
+ 
+ #ifdef _WIN32
+-  constexpr int (*get_errno)() = &WSAGetLastError;
++  int (*const get_errno)() = &WSAGetLastError;
+ #else
+   constexpr int (*get_errno)() = []() { return errno; };
+ #endif
 diff --git a/Source/Core/Core/LowEndMode.cpp b/Source/Core/Core/LowEndMode.cpp
 new file mode 100644
 index 0000000..1c742b1
@@ -1321,7 +1397,7 @@ index 0000000..7eadcad
 +  std::thread m_thread;
 +};
 diff --git a/Source/Core/DolphinQt/CMakeLists.txt b/Source/Core/DolphinQt/CMakeLists.txt
-index ad8298e..046f2fb 100644
+index ad8298e..65924d2 100644
 --- a/Source/Core/DolphinQt/CMakeLists.txt
 +++ b/Source/Core/DolphinQt/CMakeLists.txt
 @@ -369,6 +369,8 @@ add_executable(dolphin-emu
@@ -1351,6 +1427,16 @@ index ad8298e..046f2fb 100644
    Settings/TriforcePane.cpp
    Settings/TriforcePane.h
    Settings/USBDevicePicker.cpp
+@@ -568,6 +574,9 @@ if (WIN32)
+     DEBUG_POSTFIX    D
+     OUTPUT_NAME      Dolphin
+     WIN32_EXECUTABLE TRUE
++    # Main.cpp has its own wWinMain. Qt's was built with the Microsoft compiler's own object format,
++    # which other linkers can't read.
++    qt_no_entrypoint ON
+   )
+   # Delegate to Qt's official deployment binary on Windows to copy over the necessary Qt-specific libraries, etc.
+   get_target_property(MOC_EXECUTABLE_LOCATION Qt6::moc IMPORTED_LOCATION)
 diff --git a/Source/Core/DolphinQt/Config/SettingsWindow.cpp b/Source/Core/DolphinQt/Config/SettingsWindow.cpp
 index 283cd37..bdc6b51 100644
 --- a/Source/Core/DolphinQt/Config/SettingsWindow.cpp
@@ -1397,6 +1483,19 @@ index c27d6e9..678ab16 100644
    OnScreenDisplay,
    Audio,
    Paths,
+diff --git a/Source/Core/DolphinQt/Debugger/NetworkWidget.cpp b/Source/Core/DolphinQt/Debugger/NetworkWidget.cpp
+index 5478555..a215e13 100644
+--- a/Source/Core/DolphinQt/Debugger/NetworkWidget.cpp
++++ b/Source/Core/DolphinQt/Debugger/NetworkWidget.cpp
+@@ -259,7 +259,7 @@ void NetworkWidget::ConnectWidgets()
+ 
+ #if QT_VERSION >= QT_VERSION_CHECK(6, 7, 0)
+   using CheckState = Qt::CheckState;
+-  static constexpr auto checkStateChanged = &QCheckBox::checkStateChanged;
++  static const auto checkStateChanged = &QCheckBox::checkStateChanged;
+ #else
+   using CheckState = int;
+   static constexpr auto checkStateChanged = &QCheckBox::stateChanged;
 diff --git a/Source/Core/DolphinQt/GameList/GameList.cpp b/Source/Core/DolphinQt/GameList/GameList.cpp
 index 483a35b..3422e11 100644
 --- a/Source/Core/DolphinQt/GameList/GameList.cpp
@@ -3698,6 +3797,26 @@ index 2afa110..4a5e5fe 100644
    void RunGpuLoop();
    void ExitGpuLoop();
    void EmulatorState(bool running);
+diff --git a/Source/PCH/CMakeLists.txt b/Source/PCH/CMakeLists.txt
+index 9123f80..bb6dfba 100644
+--- a/Source/PCH/CMakeLists.txt
++++ b/Source/PCH/CMakeLists.txt
+@@ -5,6 +5,15 @@
+ # linking against this interface library will cause targets to enable PCH
+ add_library(use_pch INTERFACE)
+ 
++if(CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
++  # clang-cl looks for precompiled headers differently. Include the header in every file instead,
++  # which is slower to build but gives the same program.
++  target_link_libraries(use_pch INTERFACE fmt::fmt)
++  target_compile_options(use_pch INTERFACE
++    "$<$<COMPILE_LANGUAGE:CXX>:/FI${CMAKE_CURRENT_SOURCE_DIR}/pch.h>")
++  return()
++endif()
++
+ # Uncomment this return to disable PCH
+ #return()
+ 
 diff --git a/Source/UnitTests/Core/AutoProfileTest.cpp b/Source/UnitTests/Core/AutoProfileTest.cpp
 new file mode 100644
 index 0000000..5bccf74
